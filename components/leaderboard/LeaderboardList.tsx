@@ -43,7 +43,7 @@ export function LeaderboardList({
    * /daily/[date] instead of jumping to the main board.
    */
   hrefFor?: (page: number) => string;
-  /** True board ranks, supplied while searching (see app/page.tsx). */
+  /** True board ranks, supplied while searching (see HomeBoard.tsx). */
   rankById?: Map<string, number>;
   /** Last-24h entries for the strip after rank #3. */
   todayEntries?: LeaderboardEntryResult[];
