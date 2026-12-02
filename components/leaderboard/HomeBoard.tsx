@@ -18,10 +18,6 @@ import { LeaderboardList } from "./LeaderboardList";
 
 const scope: Scope = {};
 
-function useSearchQuery() {
-  return useSearchParams().get("q") ?? undefined;
-}
-
 export function HomeControls({
   categories,
   scopeTopAmount,
@@ -31,7 +27,7 @@ export function HomeControls({
   scopeTopAmount: number;
   minimumIncrement: number;
 }) {
-  const q = useSearchQuery();
+  const q = useSearchParams().get("q") ?? undefined;
 
   return (
     <>
@@ -56,8 +52,9 @@ export function HomeLeaderboard({
   scoped: LeaderboardEntryResult[];
   todayEntries: LeaderboardEntryResult[];
 }) {
-  const q = useSearchQuery();
-  const page = parsePageParam(useSearchParams().getAll("page"));
+  const params = useSearchParams();
+  const q = params.get("q") ?? undefined;
+  const page = parsePageParam(params.getAll("page"));
 
   // Searching narrows what is displayed, never what a donor's rank is, so
   // rankById is taken from `scoped` and the search filter is applied on top.
