@@ -30,7 +30,7 @@ export type ClaimError =
   | { code: "OUTBID"; floor: number }
   | { code: "DATA_UNAVAILABLE" }
   | { code: "ENTRY_CREATE_FAILED" }
-  | { code: "ORDER_CREATE_FAILED" }
+  | { code: "ORDER_CREATE_FAILED"; retryable: boolean }
   | { code: "SERVER_MISCONFIGURED" };
 
 export type ClaimOrder = {
@@ -56,6 +56,31 @@ function slugify(input: string) {
   return `${base || "entry"}-${suffix}`;
 }
 
+// The Razorpay SDK rejects with a plain `{ statusCode, error }` object for
+// API errors, and a bare Error for network failures.
+function describeOrderError(err: unknown) {
+  if (err && typeof err === "object" && "statusCode" in err) {
+    const { statusCode, error } = err as {
+      statusCode?: number;
+      error?: { code?: string; description?: string };
+    };
+    return {
+      // A 4xx (bad keys, inactive account, invalid params) fails the same way
+      // on every retry. Only 429 and 5xx can clear up on their own.
+      retryable: !statusCode || statusCode === 429 || statusCode >= 500,
+      razorpay_status: statusCode ?? null,
+      razorpay_error_code: error?.code ?? null,
+      razorpay_error_description: error?.description ?? null,
+    };
+  }
+  return {
+    retryable: true,
+    razorpay_status: null,
+    razorpay_error_code: null,
+    razorpay_error_description: err instanceof Error ? err.message : String(err),
+  };
+}
+
 export async function createClaim(
   amount: number,
   entryCategorySlug: string,
@@ -70,22 +95,25 @@ export async function createClaim(
   // A failed attempt has no entry to key on, so group each attempt under a
   // fresh id. Every early return runs through fail() so no branch is silent.
   const attemptId = crypto.randomUUID();
-  async function fail(error: ClaimError): Promise<ClaimState> {
-    if (posthog) {
-      posthog.capture({
-        distinctId: attemptId,
-        event: "claim_failed",
-        properties: {
-          code: error.code,
-          amount,
-          entry_category: entryCategorySlug,
-          scope_category: scopeCategorySlug,
-          scope_today: today,
-          ...(error.code === "OUTBID" ? { floor: error.floor } : {}),
-        },
-      });
+  // Telemetry must never decide the outcome of a claim, so a failed flush
+  // is swallowed instead of failing checkout.
+  async function track(distinctId: string, event: string, properties: Record<string, unknown>) {
+    if (!posthog) return;
+    posthog.capture({ distinctId, event, properties });
+    try {
       await posthog.flush();
-    }
+    } catch {}
+  }
+  async function fail(error: ClaimError, detail: Record<string, unknown> = {}): Promise<ClaimState> {
+    await track(attemptId, "claim_failed", {
+      code: error.code,
+      amount,
+      entry_category: entryCategorySlug,
+      scope_category: scopeCategorySlug,
+      scope_today: today,
+      ...(error.code === "OUTBID" ? { floor: error.floor } : {}),
+      ...detail,
+    });
     return { status: "error", error };
   }
 
@@ -202,45 +230,50 @@ export async function createClaim(
     key_secret: process.env.RAZORPAY_KEY_SECRET,
   });
 
+  let order;
   try {
-    const order = await razorpay.orders.create({
+    order = await razorpay.orders.create({
       amount: amount * 100,
       currency: "INR",
       receipt: entry._id,
       notes: { entryId: entry._id },
     });
-
-    await writeClient.patch(entry._id).set({ razorpayOrderId: order.id }).commit();
-
-    if (posthog) {
-      posthog.capture({
-        distinctId: entry._id,
-        event: "order_created",
-        properties: {
-          amount,
-          entry_category: entryCategorySlug,
-          scope_category: scopeCategorySlug,
-          scope_today: today,
-          has_tagline: !!tagline,
-          has_company: !!companyName,
-          razorpay_order_id: order.id,
-          entry_id: entry._id,
-        },
-      });
-      await posthog.flush();
-    }
-
-    return {
-      status: "success",
-      order: {
-        orderId: order.id,
-        amount,
-        currency: "INR",
-        keyId: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID ?? "",
-        entryId: entry._id,
-      },
-    };
-  } catch {
-    return fail({ code: "ORDER_CREATE_FAILED" });
+  } catch (err) {
+    const { retryable, ...detail } = describeOrderError(err);
+    return fail(
+      { code: "ORDER_CREATE_FAILED", retryable },
+      { stage: "order_create", entry_id: entry._id, ...detail }
+    );
   }
+
+  try {
+    await writeClient.patch(entry._id).set({ razorpayOrderId: order.id }).commit();
+  } catch {
+    return fail(
+      { code: "ORDER_CREATE_FAILED", retryable: true },
+      { stage: "entry_link", entry_id: entry._id, razorpay_order_id: order.id }
+    );
+  }
+
+  await track(entry._id, "order_created", {
+    amount,
+    entry_category: entryCategorySlug,
+    scope_category: scopeCategorySlug,
+    scope_today: today,
+    has_tagline: !!tagline,
+    has_company: !!companyName,
+    razorpay_order_id: order.id,
+    entry_id: entry._id,
+  });
+
+  return {
+    status: "success",
+    order: {
+      orderId: order.id,
+      amount,
+      currency: "INR",
+      keyId: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID ?? "",
+      entryId: entry._id,
+    },
+  };
 }

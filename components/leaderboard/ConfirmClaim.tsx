@@ -48,7 +48,9 @@ function claimErrorMessage(error: ClaimError): string {
     case "ENTRY_CREATE_FAILED":
       return "Couldn't save your claim. Try again.";
     case "ORDER_CREATE_FAILED":
-      return "Couldn't start checkout. Try again.";
+      return error.retryable
+        ? "Couldn't start checkout. Try again."
+        : "Checkout is unavailable right now. Nothing was charged. Please come back later.";
     case "SERVER_MISCONFIGURED":
       return "Something's misconfigured on our end. Try again shortly.";
   }
